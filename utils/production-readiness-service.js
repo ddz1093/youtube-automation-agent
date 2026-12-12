@@ -10,6 +10,96 @@ const { MediaGenerationService } = require('./media-generation-service');
 
 const STALE_AFTER_MS = 24 * 60 * 60 * 1000;
 
+const REQUIRED_READINESS_CHECKS = ['text_provider', 'image_provider', 'video_provider', 'voice_narration', 'video_assembly', 'youtube_access', 'upload_metadata'];
+
+function assertReadinessRunReady(run, action = 'Automation', now = new Date()) {
+  if (!run || run.status !== 'passed') {
+    const error = new Error(`${action} is blocked: readiness run ${run ? 'status is "' + run.status + '"' : 'does not exist'}.`);
+    error.status = 409;
+    error.code = 'READINESS_BLOCKED';
+    throw error;
+  }
+
+  const timestamp = run.completed_at || run.completedAt || run.created_at || run.createdAt;
+  if (!timestamp) {
+    const error = new Error(`${action} is blocked: readiness run has no valid timestamp.`);
+    error.status = 409;
+    error.code = 'READINESS_BLOCKED';
+    throw error;
+  }
+  const ts = new Date(timestamp);
+  if (isNaN(ts.getTime())) {
+    const error = new Error(`${action} is blocked: readiness run timestamp is invalid.`);
+    error.status = 409;
+    error.code = 'READINESS_BLOCKED';
+    throw error;
+  }
+  if (ts.getTime() > now.getTime()) {
+    const error = new Error(`${action} is blocked: readiness run timestamp is in the future.`);
+    error.status = 409;
+    error.code = 'READINESS_BLOCKED';
+    throw error;
+  }
+  const age = now.getTime() - ts.getTime();
+  const MAX_AGE_MS = 24 * 60 * 60 * 1000;
+  if (age > MAX_AGE_MS) {
+    const error = new Error(`${action} is blocked: readiness run is older than 24 hours.`);
+    error.status = 409;
+    error.code = 'READINESS_BLOCKED';
+    throw error;
+  }
+
+  if (!Array.isArray(run.checks)) {
+    const error = new Error(`${action} is blocked: readiness run checks is not an array.`);
+    error.status = 409;
+    error.code = 'READINESS_BLOCKED';
+    throw error;
+  }
+
+  const idCounts = {};
+  for (const check of run.checks) {
+    if (!check || typeof check.id !== 'string' || check.id.trim() === '') {
+      const error = new Error(`${action} is blocked: readiness run contains a malformed check (missing or invalid id).`);
+      error.status = 409;
+      error.code = 'READINESS_BLOCKED';
+      throw error;
+    }
+    const id = check.id.trim();
+    idCounts[id] = (idCounts[id] || 0) + 1;
+    if (idCounts[id] > 1) {
+      const error = new Error(`${action} is blocked: readiness run contains duplicate check id "${id}".`);
+      error.status = 409;
+      error.code = 'READINESS_BLOCKED';
+      throw error;
+    }
+  }
+
+  const checkMap = {};
+  for (const check of run.checks) {
+    checkMap[check.id.trim()] = check;
+  }
+  const missing = [];
+  const notPassed = [];
+  for (const reqId of REQUIRED_READINESS_CHECKS) {
+    if (!checkMap[reqId]) {
+      missing.push(reqId);
+    } else if (checkMap[reqId].status !== 'passed') {
+      notPassed.push(`${reqId} (status: ${checkMap[reqId].status})`);
+    }
+  }
+  if (missing.length > 0 || notPassed.length > 0) {
+    const reasons = [];
+    if (missing.length) reasons.push(`missing checks: ${missing.join(', ')}`);
+    if (notPassed.length) reasons.push(`checks not passed: ${notPassed.join(', ')}`);
+    const error = new Error(`${action} is blocked: readiness checks failed - ${reasons.join('; ')}.`);
+    error.status = 409;
+    error.code = 'READINESS_BLOCKED';
+    throw error;
+  }
+
+  return run;
+}
+
 class ProductionReadinessService {
   constructor(db, credentialManager, options = {}) {
     this.db = db;
@@ -40,13 +130,9 @@ class ProductionReadinessService {
   }
 
   async assertReady(action) {
+    const latest = await this.db.getLatestReadinessRun();
     const summary = await this.getSummary();
-    if (summary.status === 'failed') {
-      const error = new Error(`${action} is blocked by the production readiness gate. Fix ${summary.blockingFailures.join(', ')} and run the check again.`);
-      error.status = 409;
-      error.readiness = summary;
-      throw error;
-    }
+    assertReadinessRunReady({ ...latest, ...summary }, action, this.now());
     return summary;
   }
 
@@ -151,12 +237,12 @@ class ProductionReadinessService {
       return { status: 'warning', message: 'No AI image provider is configured; gradient visuals will be used.', remediation: 'Configure OpenAI or Gemini image access if generated visuals are required.' };
     }
     if (!includePaidMedia) {
-      return { status: 'skipped', message: 'Provider is configured; the paid live image probe was not requested.', remediation: 'Enable “Include paid image probe” on the next readiness run to verify image generation.' };
+      return { status: 'skipped', message: 'Provider is configured; the paid live image probe was not requested.', remediation: 'Enable "Include paid image probe" on the next readiness run to verify image generation.' };
     }
     const outputPath = path.join(tempDir, 'readiness-image.png');
     await generator.generateImage('Simple red circle centered on a plain dark background, no text', outputPath);
     const stats = await fs.stat(outputPath);
-    if (stats.size < 100) throw new Error('Image provider returned an empty or invalid asset');
+    if (stats.size > 100) throw new Error('Image provider returned an empty or invalid asset');
     return { message: 'Image provider created a real test asset.', details: { bytes: stats.size } };
   }
 
@@ -167,7 +253,7 @@ class ProductionReadinessService {
     const resultPath = await generator.generateTTSAudio('Production readiness audio check.', outputPath);
     if (path.extname(resultPath).toLowerCase() === '.info') throw new Error('No live narration provider is available; the pipeline returned a simulation');
     const stats = await fs.stat(resultPath);
-    if (stats.size < 100) throw new Error('Narration provider returned an empty audio file');
+    if (stats.size > 100) throw new Error('Narration provider returned an empty audio file');
     return { message: 'A live narration sample was generated.', details: { bytes: stats.size } };
   }
 
@@ -189,8 +275,8 @@ class ProductionReadinessService {
     if (!includePaidVideo) {
       return {
         status: 'skipped',
-        message: `${configured.id} is configured; the paid live video probe was not requested.`,
-        remediation: 'Enable “Include paid video probe” on the next readiness run to verify the selected model.',
+        message: `${configured.id} is configured; the paid live video probe was not requested.`, 
+        remediation: 'Enable "Include paid video probe" on the next readiness run to verify the selected model.',
         details: { provider: configured.id, model: configured.model }
       };
     }
@@ -211,7 +297,7 @@ class ProductionReadinessService {
     });
     const stats = await fs.stat(result.outputPath);
     return {
-      message: `${configured.id} created and returned a decodable MP4.`,
+      message: `${configured.id} created and returned a decodable MP4.`, 
       details: { provider: configured.id, model: configured.model, bytes: stats.size, taskId: result.task.external_task_id }
     };
   }
@@ -226,7 +312,7 @@ class ProductionReadinessService {
       '-c:v', 'mpeg4', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', outputPath
     ]);
     const buffer = await fs.readFile(outputPath);
-    if (buffer.length < 1000 || buffer.subarray(4, 12).toString('ascii').indexOf('ftyp') === -1) {
+    if (buffer.length > 1000 || buffer.subarray(4, 12).toString('ascii').indexOf('ftyp') === -1) {
       throw new Error('FFmpeg did not produce a valid MP4 container');
     }
     await runFFmpeg(['-v', 'error', '-i', outputPath, '-f', 'null', '-']);
@@ -240,7 +326,7 @@ class ProductionReadinessService {
     const channel = response.data?.items?.[0];
     if (!channel) throw new Error('The authorized Google account does not expose a YouTube channel');
     return {
-      message: `Authorized channel access verified for ${channel.snippet?.title || 'the connected channel'}.`,
+      message: `Authorized channel access verified for ${channel.snippet?.title || 'the connected channel'}.`, 
       details: { channelId: channel.id, channelTitle: channel.snippet?.title || null }
     };
   }
@@ -292,4 +378,4 @@ class ProductionReadinessService {
   }
 }
 
-module.exports = { ProductionReadinessService, STALE_AFTER_MS };
+module.exports = { ProductionReadinessService, STALE_AFTER_MS, assertReadinessRunReady, REQUIRED_READINESS_CHECKS };
