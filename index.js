@@ -1604,7 +1604,7 @@ class YouTubeAutomationAgent {
         await this.scheduler.pauseAutomation();
         await this.db.setSetting('automation_paused', 'true');
       } else if (action === 'resume') {
-        await this.scheduler.resumeAutomation();
+        if (!this.readiness) return res.status(409).json({ success: false, error: 'Automation resume is blocked because production readiness has not been verified.', code: 'READINESS_BLOCKED' }); await this.readiness.assertReady('Resume automation'); await this.scheduler.resumeAutomation();
         await this.db.setSetting('automation_paused', 'false');
       } else {
         return res.status(400).json({ error: 'Action must be pause or resume' });
