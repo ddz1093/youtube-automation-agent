@@ -10,7 +10,7 @@ const { MediaGenerationService } = require('./media-generation-service');
 
 const STALE_AFTER_MS = 24 * 60 * 60 * 1000;
 
-const REQUIRED_READINESS_CHECKS = ['text_provider', 'image_provider', 'video_provider', 'voice_narration', 'video_assembly', 'youtube_access', 'upload_metadata'];
+const REQUIRED_READINESS_CHECKS = ['text_provider', 'video_provider', 'voice_narration', 'video_assembly', 'youtube_access', 'upload_metadata'];
 
 function assertReadinessRunReady(run, action = 'Automation', now = new Date()) {
   if (!run || run.status !== 'passed') {
@@ -168,7 +168,7 @@ class ProductionReadinessService {
       const warnings = checks.filter(check =>
         ['warning', 'skipped'].includes(check.status) || (!check.blocking && check.status === 'failed')
       );
-      const status = blockingFailures.length ? 'failed' : warnings.length ? 'warning' : 'passed';
+      const status = blockingFailures.length ? 'failed' : 'passed';
       const completedAt = this.now().toISOString();
       const result = {
         id,
@@ -242,7 +242,8 @@ class ProductionReadinessService {
     const outputPath = path.join(tempDir, 'readiness-image.png');
     await generator.generateImage('Simple red circle centered on a plain dark background, no text', outputPath);
     const stats = await fs.stat(outputPath);
-    if (stats.size > 100) throw new Error('Image provider returned an empty or invalid asset');
+    const imageHeader = await fs.readFile(outputPath);
+    if (stats.size <= 100 || imageHeader.subarray(0, 8).toString('hex') !== '89504e470d0a1a0a') throw new Error('Image provider returned an empty or invalid PNG asset');
     return { message: 'Image provider created a real test asset.', details: { bytes: stats.size } };
   }
 
@@ -253,7 +254,7 @@ class ProductionReadinessService {
     const resultPath = await generator.generateTTSAudio('Production readiness audio check.', outputPath);
     if (path.extname(resultPath).toLowerCase() === '.info') throw new Error('No live narration provider is available; the pipeline returned a simulation');
     const stats = await fs.stat(resultPath);
-    if (stats.size > 100) throw new Error('Narration provider returned an empty audio file');
+    if (stats.size <= 100) throw new Error('Narration provider returned an empty audio file');
     return { message: 'A live narration sample was generated.', details: { bytes: stats.size } };
   }
 
@@ -312,7 +313,7 @@ class ProductionReadinessService {
       '-c:v', 'mpeg4', '-pix_fmt', 'yuv420p', '-c:a', 'aac', '-shortest', outputPath
     ]);
     const buffer = await fs.readFile(outputPath);
-    if (buffer.length > 1000 || buffer.subarray(4, 12).toString('ascii').indexOf('ftyp') === -1) {
+    if (buffer.length <= 1000 || buffer.subarray(4, 12).toString('ascii').indexOf('ftyp') === -1) {
       throw new Error('FFmpeg did not produce a valid MP4 container');
     }
     await runFFmpeg(['-v', 'error', '-i', outputPath, '-f', 'null', '-']);

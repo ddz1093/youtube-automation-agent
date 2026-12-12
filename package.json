@@ -15,7 +15,7 @@
     "growth:snapshot": "node scripts/growth/snapshot-github.js",
     "docs:screenshots": "node scripts/docs/capture-screenshots.js",
     "scheduler": "node schedules/daily-automation.js",
-    "test": "node --test tests/readiness-gate.test.js && node test.js",
+    "test": "node --test tests/readiness-gate.test.js tests/publishing-readiness.test.js && node test.js",
     "test:dashboard": "node --test tests/dashboard.test.js",
     "agent:strategy": "node agents/content-strategy-agent.js",
     "agent:script": "node agents/script-writer-agent.js",
