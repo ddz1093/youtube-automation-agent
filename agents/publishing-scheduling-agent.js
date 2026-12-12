@@ -2,8 +2,10 @@ const { google } = require('googleapis');
 const fs = require('fs').promises;
 const fsSync = require('fs');
 const path = require('path');
+const { runFFmpeg } = require('../utils/ffmpeg');
 const { Logger } = require('../utils/logger');
 const { assertValidYouTubeMetadata } = require('../utils/youtube-metadata-validator');
+const { assertReadinessRunReady } = require('../utils/production-readiness-service');
 
 class PublishingSchedulingAgent {
   constructor(db, credentials) {
@@ -40,6 +42,25 @@ class PublishingSchedulingAgent {
     } catch (error) {
       this.logger.warn('No existing publish queue found');
     }
+  }
+
+  async assertPublishingReadiness(action = 'Publishing') {
+    let readinessRun;
+    try {
+      if (typeof this.db.getLatestReadinessRun !== 'function') {
+        readinessRun = null;
+      } else {
+        readinessRun = await this.db.getLatestReadinessRun();
+      }
+    } catch (cause) {
+      const error = new Error(`${action} is blocked: readiness evidence could not be loaded.`);
+      error.status = 409;
+      error.code = 'READINESS_BLOCKED';
+      error.cause = cause;
+      throw error;
+    }
+
+    return assertReadinessRunReady(readinessRun, action);
   }
 
   async scheduleContent(productionData) {
@@ -101,18 +122,7 @@ class PublishingSchedulingAgent {
   async publishContent(contentId, options = {}) {
     try {
       let productionBundle = null;
-      if (this.db.getLatestReadinessRun) {
-        const readiness = await this.db.getLatestReadinessRun();
-        if (readiness?.status === 'failed') {
-          const failures = readiness.checks
-            .filter(check => check.blocking && check.status === 'failed')
-            .map(check => check.id);
-          const error = new Error(`Publishing is blocked by the production readiness gate. Fix ${failures.join(', ')} and run the check again.`);
-          error.status = 409;
-          error.code = 'READINESS_BLOCKED';
-          throw error;
-        }
-      }
+      await this.assertPublishingReadiness('Publishing');
       if (this.db.getProductionBundle) {
         productionBundle = await this.db.getProductionBundle(contentId);
         if (productionBundle && !['verified', 'not_required'].includes(productionBundle.provenance?.status || 'not_required')) {
@@ -197,6 +207,7 @@ class PublishingSchedulingAgent {
   }
 
   async uploadToYouTube(scheduleEntry, options = {}) {
+    await this.assertPublishingReadiness('YouTube upload');
     const { metadata } = scheduleEntry;
     const validation = assertValidYouTubeMetadata(metadata.seo);
     if (validation.warnings.length) {
@@ -313,13 +324,25 @@ class PublishingSchedulingAgent {
   async getVideoStream(videoPath) {
     try {
       const stats = await fs.stat(videoPath);
-      if (!stats.isFile() || path.extname(videoPath).toLowerCase() !== '.mp4') {
-        throw new Error('placeholder asset');
+      if (!stats.isFile() || stats.size <= 1000 || path.extname(videoPath).toLowerCase() !== '.mp4') {
+        throw new Error('missing, empty, or non-MP4 asset');
       }
+
+      // Decode one actual video frame before allowing upload.
+      await runFFmpeg([
+        '-v', 'error',
+        '-i', videoPath,
+        '-map', '0:v:0',
+        '-frames:v', '1',
+        '-f', 'null',
+        '-'
+      ]);
 
       return fsSync.createReadStream(videoPath);
     } catch (error) {
-      throw new Error('video file not found — refusing to upload placeholder');
+      const wrapped = new Error('video file not found or invalid, or has no decodable video frame — refusing to upload');
+      wrapped.cause = error;
+      throw wrapped;
     }
   }
   async uploadThumbnail(videoId, thumbnailPath) {

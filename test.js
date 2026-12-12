@@ -5,10 +5,36 @@ const { AudienceEngagementService } = require('./utils/audience-engagement-servi
 const { DailyAutomation } = require('./schedules/daily-automation');
 const chalk = require('chalk');
 const path = require('path');
-const { ProductionReadinessService } = require('./utils/production-readiness-service');
+const {
+  ProductionReadinessService,
+  REQUIRED_READINESS_CHECKS
+} = require('./utils/production-readiness-service');
 const { normalizeTags, validateYouTubeMetadata } = require('./utils/youtube-metadata-validator');
 const { getPolishAndAudioSuites } = require('./tests/polish-and-audio.test');
 const { getMultiChannelSuites } = require('./tests/multi-channel-workspaces.test');
+
+function createPassingReadinessRun() {
+  const now = new Date().toISOString();
+
+  return {
+    id: 'system-test-readiness',
+    status: 'passed',
+    checks: REQUIRED_READINESS_CHECKS.map(id => ({
+      id,
+      status: 'passed'
+    })),
+    summary: {
+      passed: REQUIRED_READINESS_CHECKS.length,
+      warnings: 0,
+      failed: 0,
+      blockingFailures: []
+    },
+    startedAt: now,
+    completedAt: now,
+    started_at: now,
+    completed_at: now
+  };
+}
 
 class SystemTest {
   constructor() {
@@ -1635,6 +1661,7 @@ class SystemTest {
     const db = new Database();
     db.dbPath = path.join(directory, 'provenance.db');
     await db.initialize();
+    await db.saveReadinessRun(createPassingReadinessRun());
     const productionId = 'prod-provenance-test';
     const videoPath = path.join(directory, 'video.mp4');
     const audioPath = path.join(directory, 'narration.mp3');
@@ -1728,6 +1755,8 @@ class SystemTest {
       publishing.youtube = {
         videos: { insert: async request => { uploadRequest = request; return { data: { id: 'provenance-video' } }; } }
       };
+      publishing.getVideoStream = async () =>
+        require('stream').Readable.from(Buffer.from('provenance-test-stream'));
       await publishing.uploadToYouTube({
         publishTime: new Date(Date.now() + 86400000).toISOString(),
         metadata: {
@@ -2527,7 +2556,9 @@ class SystemTest {
       silenceReason: 'This test fixture is intentionally silent.',
       silenceConfirmedAt: new Date().toISOString()
     };
+    const readinessRun = createPassingReadinessRun();
     const agent = new PublishingSchedulingAgent({
+      getLatestReadinessRun: async () => readinessRun,
       updateScheduleEntry: async () => {}
     }, {});
 
@@ -2543,7 +2574,10 @@ class SystemTest {
       throw new Error('publishContent removed the wrong publish queue entries');
     }
 
-    const missingNarration = new PublishingSchedulingAgent({ updateScheduleEntry: async () => {} }, {});
+    const missingNarration = new PublishingSchedulingAgent({
+      getLatestReadinessRun: async () => readinessRun,
+      updateScheduleEntry: async () => {}
+    }, {});
     missingNarration.publishQueue = [{ productionId: 'prod-no-audio', status: 'scheduled', metadata: {} }];
     missingNarration.uploadToYouTube = async () => { throw new Error('Upload must not start without narration'); };
     let narrationPublishBlocked = false;
@@ -2567,6 +2601,7 @@ class SystemTest {
 
     let uncertainUpdates = [];
     const uncertain = new PublishingSchedulingAgent({
+      getLatestReadinessRun: async () => readinessRun,
       updateScheduleEntry: async entry => uncertainUpdates.push({ ...entry })
     }, {});
     uncertain.publishQueue = [
@@ -2601,6 +2636,7 @@ class SystemTest {
       youtubeId: 'youtube-existing', metadata: { audio: intentionalAudio }
     };
     const reconcile = new PublishingSchedulingAgent({
+      getLatestReadinessRun: async () => readinessRun,
       getLatestScheduleEntry: async () => recorded,
       updateScheduleEntry: async () => {}
     }, {});
@@ -2640,7 +2676,10 @@ class SystemTest {
     }
 
     let uploadMetadata = null;
-    const immediate = new PublishingSchedulingAgent({ updateScheduleEntry: async () => {} }, {});
+    const immediate = new PublishingSchedulingAgent({
+      getLatestReadinessRun: async () => readinessRun,
+      updateScheduleEntry: async () => {}
+    }, {});
     immediate.youtube = {
       videos: { insert: async request => { uploadMetadata = request.requestBody; return { data: { id: 'youtube-now' } }; } },
       thumbnails: { set: async () => {} }, captions: { insert: async () => {} }
